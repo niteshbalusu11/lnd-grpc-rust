@@ -2,7 +2,7 @@ use hyper::{Request, Response, Uri};
 use hyper_openssl::client::legacy::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use openssl::{
     ssl::{SslConnector, SslMethod},
     x509::{store::X509StoreBuilder, verify::X509VerifyFlags, X509},
@@ -13,6 +13,7 @@ use std::{
     error::Error,
     fmt,
     task::Poll,
+    time::Duration,
 };
 use tonic_openssl::ALPN_H2_WIRE;
 use tower::Service;
@@ -336,14 +337,95 @@ impl tonic::service::Interceptor for MacaroonInterceptor {
     }
 }
 
+/// Configuration options for connecting to an LND node.
+///
+/// Construct with [`ConnectOptions::new`] or [`ConnectOptions::default`] and
+/// configure via the builder methods. By default, HTTP/2 keepalive is disabled,
+/// matching the behaviour of [`connect`] and [`connect_nodes`].
+///
+/// # LND server keepalive limits
+///
+/// LND enforces a gRPC keepalive policy configured by two options under
+/// `[grpc]` in `lnd.conf`:
+///
+/// - `grpc.client-ping-min-wait` (default `5s`): minimum duration a client must
+///   wait between keepalive pings.
+/// - `grpc.client-allow-ping-without-stream` (default `false`): whether the
+///   server permits client keepalive pings when no RPC stream is active.
+///
+/// Against an LND node with default settings, choose an interval comfortably
+/// above `5s` to allow for timer and network jitter (for example, an interval
+/// of `20s` with a timeout of `10s`), and keep `http2_keep_alive_while_idle`
+/// set to `false` unless `grpc.client-allow-ping-without-stream=true` is
+/// configured on the server.
+///
+/// If a client sends pings faster than `grpc.client-ping-min-wait`, or sends
+/// pings while idle when `grpc.client-allow-ping-without-stream=false`, LND's
+/// gRPC server closes the HTTP/2 connection with a `GOAWAY` frame carrying
+/// `ENHANCE_YOUR_CALM` (`too_many_pings`), failing active RPCs and streams.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConnectOptions {
+    http2_keep_alive_interval: Option<Duration>,
+    http2_keep_alive_timeout: Option<Duration>,
+    http2_keep_alive_while_idle: bool,
+}
+
+impl ConnectOptions {
+    /// Creates default connection options (HTTP/2 keepalive disabled).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the interval at which HTTP/2 `PING` frames are sent when no frames
+    /// have been received from the peer.
+    ///
+    /// Pass `None` to disable HTTP/2 keepalive (the default).
+    ///
+    /// Against an LND node with default settings (`grpc.client-ping-min-wait=5s`),
+    /// set this comfortably above `5s` (for example `20s`). Setting an interval
+    /// at or below `grpc.client-ping-min-wait` causes LND to close the
+    /// connection with HTTP/2 `GOAWAY` (`ENHANCE_YOUR_CALM` / `too_many_pings`).
+    pub fn http2_keep_alive_interval(mut self, interval: impl Into<Option<Duration>>) -> Self {
+        self.http2_keep_alive_interval = interval.into();
+        self
+    }
+
+    /// Sets how long to wait for a keepalive `PING` acknowledgement before
+    /// closing the HTTP/2 connection and failing in-flight calls.
+    ///
+    /// Does nothing unless [`Self::http2_keep_alive_interval`] is set. If
+    /// unset, hyper's default timeout of `20s` is used.
+    pub fn http2_keep_alive_timeout(mut self, timeout: Duration) -> Self {
+        self.http2_keep_alive_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets whether HTTP/2 keepalive pings are sent even when no RPC or stream
+    /// is active.
+    ///
+    /// Defaults to `false`. Does nothing unless
+    /// [`Self::http2_keep_alive_interval`] is set.
+    ///
+    /// LND defaults to `grpc.client-allow-ping-without-stream=false`, so
+    /// enabling this against a default LND node will cause LND to close idle
+    /// connections with `ENHANCE_YOUR_CALM` (`too_many_pings`). Only enable
+    /// this if the target LND node has
+    /// `grpc.client-allow-ping-without-stream=true`.
+    pub fn http2_keep_alive_while_idle(mut self, enabled: bool) -> Self {
+        self.http2_keep_alive_while_idle = enabled;
+        self
+    }
+}
+
 async fn get_channel(
     cert: String,
     socket: String,
+    options: ConnectOptions,
 ) -> Result<MyChannel, Box<dyn std::error::Error>> {
-    let lnd_address = format!("https://{}", socket).to_string();
+    let lnd_address = format!("https://{}", socket);
     let pem = hex::decode(cert)?;
     let uri = lnd_address.parse::<Uri>()?;
-    let channel = MyChannel::new(Some(pem), uri).await?;
+    let channel = MyChannel::new_with_options(Some(pem), uri, options).await?;
     Ok(channel)
 }
 
@@ -419,12 +501,31 @@ pub async fn connect(
     macaroon: String,
     socket: String,
 ) -> Result<LndClient, Box<dyn std::error::Error>> {
-    let channel = get_channel(cert, socket).await?;
+    connect_with_options(cert, macaroon, socket, ConnectOptions::default()).await
+}
+
+/// Connects to an LND node using the supplied [`ConnectOptions`].
+pub async fn connect_with_options(
+    cert: String,
+    macaroon: String,
+    socket: String,
+    options: ConnectOptions,
+) -> Result<LndClient, Box<dyn std::error::Error>> {
+    let channel = get_channel(cert, socket, options).await?;
     Ok(build_lnd_client(channel, macaroon))
 }
 
 pub async fn connect_nodes(
     nodes: impl IntoIterator<Item = LndNodeConfig>,
+) -> Result<LndNodeClients, LndConnectError> {
+    connect_nodes_with_options(nodes, ConnectOptions::default()).await
+}
+
+/// Connects to multiple LND nodes using the supplied [`ConnectOptions`] for
+/// each connection.
+pub async fn connect_nodes_with_options(
+    nodes: impl IntoIterator<Item = LndNodeConfig>,
+    options: ConnectOptions,
 ) -> Result<LndNodeClients, LndConnectError> {
     let mut configs = Vec::new();
     let mut aliases = HashSet::new();
@@ -444,12 +545,13 @@ pub async fn connect_nodes(
     let mut clients = HashMap::with_capacity(configs.len());
     for config in configs {
         let alias = config.alias;
-        let client = connect(config.cert, config.macaroon, config.socket)
-            .await
-            .map_err(|source| LndConnectError::NodeConnect {
-                alias: alias.clone(),
-                message: source.to_string(),
-            })?;
+        let client =
+            connect_with_options(config.cert, config.macaroon, config.socket, options.clone())
+                .await
+                .map_err(|source| LndConnectError::NodeConnect {
+                    alias: alias.clone(),
+                    message: source.to_string(),
+                })?;
         clients.insert(alias, client);
     }
 
@@ -468,16 +570,36 @@ enum MyClient {
     Tls(Client<HttpsConnector<HttpConnector>, tonic::body::Body>),
 }
 
+fn client_builder(options: &ConnectOptions) -> hyper_util::client::legacy::Builder {
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder.http2_only(true);
+    if let Some(interval) = options.http2_keep_alive_interval {
+        builder.timer(TokioTimer::new());
+        builder.http2_keep_alive_interval(interval);
+        if let Some(timeout) = options.http2_keep_alive_timeout {
+            builder.http2_keep_alive_timeout(timeout);
+        }
+        builder.http2_keep_alive_while_idle(options.http2_keep_alive_while_idle);
+    }
+    builder
+}
+
 impl MyChannel {
     pub async fn new(certificate: Option<Vec<u8>>, uri: Uri) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_options(certificate, uri, ConnectOptions::default()).await
+    }
+
+    /// Creates a channel using the supplied [`ConnectOptions`] for either
+    /// clear-text (`certificate == None`) or TLS (`certificate == Some(pem)`).
+    pub async fn new_with_options(
+        certificate: Option<Vec<u8>>,
+        uri: Uri,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         let client = match certificate {
-            None => MyClient::ClearText(
-                Client::builder(TokioExecutor::new())
-                    .http2_only(true)
-                    .build(http),
-            ),
+            None => MyClient::ClearText(client_builder(&options).build(http)),
             Some(pem) => {
                 let ca = X509::from_pem(&pem[..])?;
                 let mut connector = SslConnector::builder(SslMethod::tls())?;
@@ -499,11 +621,7 @@ impl MyChannel {
                     c.set_verify_hostname(false);
                     Ok(())
                 });
-                MyClient::Tls(
-                    Client::builder(TokioExecutor::new())
-                        .http2_only(true)
-                        .build(https),
-                )
+                MyClient::Tls(client_builder(&options).build(https))
             }
         };
 
