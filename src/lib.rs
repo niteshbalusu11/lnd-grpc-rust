@@ -393,10 +393,10 @@ impl tonic::service::Interceptor for MacaroonInterceptor {
 ///   not, pings on such a connection must be at least two hours apart.
 ///
 /// LND goes by when pings **arrive**. A ping that arrives sooner than allowed
-/// is counted as a strike. After the server has sent the headers, data or
-/// trailers of a call it handled (not the answer to a call it turned away
-/// before handling it), the next ping is let through without this check and
-/// clears the strikes. On the third strike the server closes the connection
+/// is counted as a strike. After the server has sent headers, data or
+/// trailers on a stream it accepted (not when it rejects a request at the
+/// HTTP/2 level before accepting the stream), the next ping is let through
+/// without this check and clears the strikes. On the third strike the server closes the connection
 /// with a `GOAWAY` frame carrying `ENHANCE_YOUR_CALM` (`too_many_pings`),
 /// which fails every call and stream on it.
 ///
@@ -495,8 +495,8 @@ impl ConnectOptions {
     ///
     /// With `true`, pings also go out on a connection with no call open. A
     /// default LND node (`grpc.client-allow-ping-without-stream=false`)
-    /// wants such pings to arrive at least two hours apart, so with a
-    /// shorter interval it closes idle connections with `ENHANCE_YOUR_CALM`
+    /// wants such pings to arrive at least two hours apart, and closes an
+    /// idle connection whose pings arrive sooner with `ENHANCE_YOUR_CALM`
     /// (`too_many_pings`). Only set this for an LND node that has
     /// `grpc.client-allow-ping-without-stream=true`.
     pub fn http2_keep_alive_while_idle(mut self, enabled: bool) -> Self {
@@ -637,7 +637,8 @@ pub async fn connect_nodes(
 /// each connection.
 ///
 /// The aliases of all nodes are checked first. The options are checked when a
-/// node's channel is created, after that node's certificate has been decoded:
+/// node's channel is created, after that node's certificate has been decoded
+/// from hex and its address parsed, and before the certificate itself is read:
 /// a keepalive duration that [`ConnectOptions`] refuses then comes back as
 /// [`LndConnectError::NodeConnect`] for the first node, and with no nodes
 /// nothing is checked.
