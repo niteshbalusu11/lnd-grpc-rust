@@ -117,6 +117,42 @@ let alice_info = clients
 println!("{:#?}", alice_info);
 ```
 
+### HTTP/2 keepalive
+
+Long-lived gRPC streams (such as `HtlcInterceptor` or `SubscribeInvoices`) can
+silently stall if the network drops or the remote host pauses without closing
+the TCP connection. Use `ConnectOptions` with `connect_with_options` (or
+`connect_nodes_with_options`) to enable HTTP/2 keepalive pings so stalled
+connections fail after a bounded time:
+
+```rust
+use std::time::Duration;
+
+let options = lnd_grpc_rust::ConnectOptions::new()
+    .http2_keep_alive_interval(Duration::from_secs(20))
+    .http2_keep_alive_timeout(Duration::from_secs(10));
+
+let mut client = lnd_grpc_rust::connect_with_options(cert, macaroon, socket, options)
+    .await
+    .expect("failed to connect");
+```
+
+By default, LND enforces `grpc.client-ping-min-wait=5s` and
+`grpc.client-allow-ping-without-stream=false`. Keep the ping interval well above
+`5s` and leave `http2_keep_alive_while_idle` at its default (`false`) unless the
+target LND node explicitly enables `grpc.client-allow-ping-without-stream=true`.
+
+Keepalive needs a Tokio runtime with the time driver enabled (`#[tokio::main]`
+or `enable_all`); without it the first call panics. The interval and timeout
+must be greater than zero and at most one day. When a ping goes unanswered,
+the connection is closed: a request still waiting for its response headers
+normally fails with `Unavailable`, an unfinished response or open stream with
+`Unknown` (a broken connection), and later calls use another connection. Drop
+streams (and the request sender of a bidirectional call) when they are done:
+one that is still held, even after it has been read to its end, can keep the
+pings going. The
+`ConnectOptions` documentation has the details.
+
 ## License
 
 MIT
