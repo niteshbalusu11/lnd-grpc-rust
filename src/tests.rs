@@ -224,11 +224,14 @@ fn h2_frame_len(frame_hdr: &[u8; 9]) -> usize {
 /// Serves one connection of a stalled clear-text server: the HTTP/2
 /// handshake, then frames are read until the request's HEADERS frame, the
 /// response headers are written if asked for, and `seen` is signalled. Nothing
-/// is read or written after that (no PING answers, no close).
+/// is written after that (no PING answers, no close). The client's frames are
+/// still read, and `ping_seen` is signalled for each PING it sends, until the
+/// client closes the connection.
 async fn serve_stalled_cleartext(
     stream: &mut tokio::net::TcpStream,
     stall_after: StallAfter,
     seen: &tokio::sync::mpsc::UnboundedSender<()>,
+    ping_seen: &tokio::sync::mpsc::UnboundedSender<()>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -262,7 +265,16 @@ async fn serve_stalled_cleartext(
         stream.flush().await?;
     }
     let _ = seen.send(());
-    Ok(())
+
+    loop {
+        stream.read_exact(&mut frame_hdr).await?;
+        let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
+        stream.read_exact(&mut payload).await?;
+        // A PING frame that is not an acknowledgement.
+        if frame_hdr[3] == 0x06 && frame_hdr[4] & 0x01 == 0 {
+            let _ = ping_seen.send(());
+        }
+    }
 }
 
 /// The blocking twin of [`serve_stalled_cleartext`] for the TLS server, which
@@ -298,11 +310,14 @@ fn serve_stalled_sync(
 }
 
 /// A stalled test server: its address, a receiver that gets one message each
-/// time a request's headers have arrived on a live HTTP/2 connection, and a
-/// guard that keeps the server (and its open connections) alive until dropped.
+/// time a request's headers have arrived on a live HTTP/2 connection, a
+/// receiver that gets one message for each PING a client sends afterwards
+/// (clear-text server only), and a guard that keeps the server (and its open
+/// connections) alive until dropped.
 struct StalledServer<G> {
     addr: std::net::SocketAddr,
     request_seen: tokio::sync::mpsc::UnboundedReceiver<()>,
+    ping_seen: tokio::sync::mpsc::UnboundedReceiver<()>,
     _shutdown: G,
 }
 
@@ -316,12 +331,27 @@ impl<G> StalledServer<G> {
             .expect("the server should receive the request")
             .expect("the server task ended");
     }
+
+    /// Waits until the server has received a keepalive PING from a client.
+    async fn wait_for_ping(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), self.ping_seen.recv())
+            .await
+            .expect("the server should receive a PING")
+            .expect("the server task ended");
+    }
+
+    /// Whether a PING has arrived that no `wait_for_ping` has taken yet.
+    fn has_unseen_ping(&mut self) -> bool {
+        self.ping_seen.try_recv().is_ok()
+    }
 }
 
 /// Spawns a local clear-text TCP server that completes the HTTP/2 handshake,
 /// takes each connection as far as `stall_after` says, and then goes
-/// completely quiet (no PING ACKs, no further frames, no close) until the
-/// returned server is dropped.
+/// completely quiet (no PING ACKs, no further frames, no close). Each
+/// connection is served by its own task, which holds it open until the client
+/// closes it or the test's runtime ends; dropping the returned server stops
+/// it accepting.
 async fn spawn_stalled_cleartext_h2_server(
     stall_after: StallAfter,
 ) -> StalledServer<tokio::sync::oneshot::Sender<()>> {
@@ -329,27 +359,31 @@ async fn spawn_stalled_cleartext_h2_server(
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ping_tx, ping_rx) = tokio::sync::mpsc::unbounded_channel();
 
     tokio::spawn(async move {
-        let mut held = Vec::new();
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break };
-                    if serve_stalled_cleartext(&mut stream, stall_after, &seen_tx).await.is_ok() {
-                        // Keep the TCP connection open without responding to PINGs.
-                        held.push(stream);
-                    }
+                    let seen_tx = seen_tx.clone();
+                    let ping_tx = ping_tx.clone();
+                    tokio::spawn(async move {
+                        // Ends when the client closes the connection; until then the
+                        // connection stays open and unanswered.
+                        let _ = serve_stalled_cleartext(&mut stream, stall_after, &seen_tx, &ping_tx)
+                            .await;
+                    });
                 }
             }
         }
-        drop(held);
     });
 
     StalledServer {
         addr,
         request_seen: seen_rx,
+        ping_seen: ping_rx,
         _shutdown: shutdown_tx,
     }
 }
@@ -417,6 +451,8 @@ fn spawn_stalled_tls_h2_server(
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
     let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    // The TLS server does not report PINGs: the sender is dropped at once.
+    let (_, ping_rx) = tokio::sync::mpsc::unbounded_channel();
 
     std::thread::spawn(move || {
         let mut held = Vec::with_capacity(expected_conns);
@@ -439,6 +475,7 @@ fn spawn_stalled_tls_h2_server(
         StalledServer {
             addr,
             request_seen: seen_rx,
+            ping_seen: ping_rx,
             _shutdown: shutdown_tx,
         },
         cert_hex,
@@ -563,12 +600,23 @@ async fn test_http2_keepalive_fails_open_stream_that_goes_quiet() {
     .into_inner();
     server.wait_for_request().await;
 
-    // The error here is a broken connection, not "keep-alive timed out": only the fact
-    // that the stream ends is asserted.
+    // The stream fails because the client's PING went unanswered: the server saw that
+    // PING, and the status is the one a broken connection gives an open stream (`Unknown`,
+    // not the "keep-alive timed out" a call still waiting for its headers gets).
     let next = tokio::time::timeout(Duration::from_secs(5), stream.message())
         .await
         .expect("keepalive should fail the quiet stream well before 5s");
-    assert!(next.is_err(), "the quiet stream should fail, got: {next:?}");
+    let status = next.expect_err("the quiet stream should fail");
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unknown,
+        "unexpected status for a stream whose connection was closed: {status:?}"
+    );
+    server.wait_for_ping().await;
+    assert!(
+        !server.has_unseen_ping(),
+        "one unanswered PING should end the connection"
+    );
 
     // Without keepalive the same open stream is still waiting past interval + timeout.
     let default_channel = MyChannel::new(None, uri).await.unwrap();
@@ -589,10 +637,15 @@ async fn test_http2_keepalive_fails_open_stream_that_goes_quiet() {
         pending.is_err(),
         "a stream without keepalive should still be waiting after 500ms, got: {pending:?}"
     );
+    assert!(
+        !server.has_unseen_ping(),
+        "a client without keepalive should send no PING"
+    );
 }
 
 /// Durations hyper cannot work with are refused when the channel is created (hyper
-/// panics on overflow for very large ones), and the largest accepted ones work.
+/// panics on overflow for very large ones), and the largest accepted ones work: hyper adds
+/// the interval to a time when a call starts, and the timeout when it has sent a PING.
 #[tokio::test]
 async fn test_http2_keepalive_durations_are_checked() {
     let uri = "http://127.0.0.1:1".parse::<Uri>().unwrap();
@@ -623,14 +676,14 @@ async fn test_http2_keepalive_durations_are_checked() {
         assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput);
     }
 
-    // The largest accepted values: a call goes out and waits, without a panic in hyper's
-    // deadline arithmetic.
+    // The largest accepted interval: a call goes out and waits, without a panic where
+    // hyper adds the interval.
     let mut server = spawn_stalled_cleartext_h2_server(StallAfter::Request).await;
     let uri = format!("http://{}", server.addr).parse::<Uri>().unwrap();
     let options = ConnectOptions::new()
         .http2_keep_alive_interval(ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION)
         .http2_keep_alive_timeout(ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION);
-    let channel = MyChannel::new_with_options(None, uri, options)
+    let channel = MyChannel::new_with_options(None, uri.clone(), options)
         .await
         .unwrap();
     let mut client = build_lnd_client(channel, "deadbeef".to_string());
@@ -640,6 +693,27 @@ async fn test_http2_keepalive_durations_are_checked() {
         Duration::from_millis(200),
     )
     .await;
+
+    // The largest accepted timeout, with a short interval so that the PING goes out: once
+    // the server has the PING, hyper has added the timeout, and the call still waits.
+    let options = ConnectOptions::new()
+        .http2_keep_alive_interval(Duration::from_millis(50))
+        .http2_keep_alive_timeout(ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION);
+    let channel = MyChannel::new_with_options(None, uri, options)
+        .await
+        .unwrap();
+    let mut client = build_lnd_client(channel, "deadbeef".to_string());
+    let call = client.lightning().get_info(lnrpc::GetInfoRequest {});
+    tokio::pin!(call);
+    tokio::select! {
+        done = &mut call => panic!("the call ended before the server had its PING: {done:?}"),
+        _ = server.wait_for_ping() => {}
+    }
+    let pending = tokio::time::timeout(Duration::from_millis(200), &mut call).await;
+    assert!(
+        pending.is_err(),
+        "the call should wait for the PING's answer, got: {pending:?}"
+    );
 }
 
 #[tokio::test]

@@ -145,8 +145,10 @@ target LND node explicitly enables `grpc.client-allow-ping-without-stream=true`.
 Keepalive needs a Tokio runtime with the time driver enabled (`#[tokio::main]`
 or `enable_all`); without it the first call panics. The interval and timeout
 must be greater than zero and at most one day. When a ping goes unanswered, a
-call waiting for its response fails with `Unavailable`, an open stream fails
-with `Unknown` (a broken connection), and the next call reconnects. The
+call still waiting for its response headers fails with `Unavailable`, a call or
+stream that already has them fails with `Unknown` (a broken connection), and
+later calls use another connection. Drop a stream when it is done: one that is
+still held, even after it has been read to its end, keeps the pings going. The
 `ConnectOptions` documentation has the details.
 
 ## License
