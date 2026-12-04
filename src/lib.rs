@@ -343,27 +343,57 @@ impl tonic::service::Interceptor for MacaroonInterceptor {
 /// configure via the builder methods. By default, HTTP/2 keepalive is disabled,
 /// matching the behaviour of [`connect`] and [`connect_nodes`].
 ///
+/// # HTTP/2 keepalive
+///
+/// With [`Self::http2_keep_alive_interval`] set, the client sends an HTTP/2
+/// `PING` on a connection once nothing has been read on it for that long, and
+/// closes the connection when the answer does not arrive within
+/// [`Self::http2_keep_alive_timeout`]. Calls and streams on that connection
+/// then fail instead of waiting for ever on a peer that went quiet without
+/// closing (a network fault, a paused host).
+///
+/// What the caller sees when a ping times out:
+///
+/// - A call still waiting for its response headers fails with
+///   `Code::Unavailable`, and `keep-alive timed out` appears in the error's
+///   source chain.
+/// - A stream that already received its response headers fails with
+///   `Code::Unknown` ("error reading a body from connection", a broken pipe
+///   underneath). This cannot be told apart from other losses of the
+///   connection.
+/// - The next call opens a new connection, with the same settings.
+///
+/// # Requirements and limits
+///
+/// - Keepalive needs a Tokio runtime with the time driver enabled
+///   (`#[tokio::main]`, `Builder::enable_time` or `enable_all`). On a runtime
+///   without it, the first call on a client with keepalive **panics**.
+/// - The interval and the timeout must be greater than zero and at most
+///   [`Self::MAX_HTTP2_KEEP_ALIVE_DURATION`]. [`MyChannel::new_with_options`],
+///   [`connect_with_options`] and [`connect_nodes_with_options`] return an
+///   error for any other value.
+///
 /// # LND server keepalive limits
 ///
-/// LND enforces a gRPC keepalive policy configured by two options under
+/// LND's gRPC server (grpc-go) limits client pings with two options under
 /// `[grpc]` in `lnd.conf`:
 ///
-/// - `grpc.client-ping-min-wait` (default `5s`): minimum duration a client must
-///   wait between keepalive pings.
-/// - `grpc.client-allow-ping-without-stream` (default `false`): whether the
-///   server permits client keepalive pings when no RPC stream is active.
+/// - `grpc.client-ping-min-wait` (default `5s`): the shortest time allowed
+///   between two client pings while a call or stream is open.
+/// - `grpc.client-allow-ping-without-stream` (default `false`): whether
+///   client pings are allowed while no call or stream is open. When they are
+///   not, pings on such a connection must be at least two hours apart.
 ///
-/// Against an LND node with default settings, choose an interval comfortably
-/// above `5s` to allow for timer and network jitter (for example, an interval
-/// of `20s` with a timeout of `10s`), and keep `http2_keep_alive_while_idle`
-/// set to `false` unless `grpc.client-allow-ping-without-stream=true` is
-/// configured on the server.
+/// A ping that arrives sooner than allowed is counted. The count is cleared
+/// whenever the server sends headers or data on the connection. On the third
+/// counted ping the server closes the connection with a `GOAWAY` frame
+/// carrying `ENHANCE_YOUR_CALM` (`too_many_pings`), which fails every call and
+/// stream on it.
 ///
-/// If a client sends pings faster than `grpc.client-ping-min-wait`, or sends
-/// pings while idle when `grpc.client-allow-ping-without-stream=false`, LND's
-/// gRPC server closes the HTTP/2 connection with a `GOAWAY` frame carrying
-/// `ENHANCE_YOUR_CALM` (`too_many_pings`), failing active RPCs and streams.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Against an LND node with default settings, use an interval well above `5s`
+/// (for example `20s`, with a timeout of `10s`) and leave
+/// [`Self::http2_keep_alive_while_idle`] at `false`.
+#[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
     http2_keep_alive_interval: Option<Duration>,
     http2_keep_alive_timeout: Option<Duration>,
@@ -371,49 +401,102 @@ pub struct ConnectOptions {
 }
 
 impl ConnectOptions {
+    /// The largest keepalive interval and timeout accepted (one day).
+    ///
+    /// The HTTP/2 client adds these durations to the current time; a very
+    /// large value (such as `Duration::MAX`) would overflow there and panic,
+    /// so values above this limit are refused when the channel is created.
+    pub const MAX_HTTP2_KEEP_ALIVE_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+
     /// Creates default connection options (HTTP/2 keepalive disabled).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets the interval at which HTTP/2 `PING` frames are sent when no frames
-    /// have been received from the peer.
+    /// Sets how long a connection may go without anything being read on it
+    /// before an HTTP/2 `PING` is sent.
     ///
     /// Pass `None` to disable HTTP/2 keepalive (the default).
     ///
-    /// Against an LND node with default settings (`grpc.client-ping-min-wait=5s`),
-    /// set this comfortably above `5s` (for example `20s`). Setting an interval
-    /// at or below `grpc.client-ping-min-wait` causes LND to close the
-    /// connection with HTTP/2 `GOAWAY` (`ENHANCE_YOUR_CALM` / `too_many_pings`).
+    /// The time is counted from the last response headers, response data or
+    /// trailers read by a call, or from the answer to the previous ping.
+    /// Other frames from the peer (window updates, the peer's own pings) do
+    /// not restart it. Two pings are therefore never closer together than
+    /// the interval plus the time the answer takes.
+    ///
+    /// Must be greater than zero and at most
+    /// [`Self::MAX_HTTP2_KEEP_ALIVE_DURATION`].
+    ///
+    /// Against an LND node with default settings
+    /// (`grpc.client-ping-min-wait=5s`), set this well above `5s` (for example
+    /// `20s`). With a shorter interval LND closes a connection whose streams
+    /// are quiet after a few pings: see
+    /// [LND server keepalive limits](Self#lnd-server-keepalive-limits).
     pub fn http2_keep_alive_interval(mut self, interval: impl Into<Option<Duration>>) -> Self {
         self.http2_keep_alive_interval = interval.into();
         self
     }
 
-    /// Sets how long to wait for a keepalive `PING` acknowledgement before
-    /// closing the HTTP/2 connection and failing in-flight calls.
+    /// Sets how long to wait for the answer to a keepalive `PING` before
+    /// closing the HTTP/2 connection and failing the calls and streams on it.
     ///
     /// Does nothing unless [`Self::http2_keep_alive_interval`] is set. If
     /// unset, hyper's default timeout of `20s` is used.
+    ///
+    /// Must be greater than zero and at most
+    /// [`Self::MAX_HTTP2_KEEP_ALIVE_DURATION`].
     pub fn http2_keep_alive_timeout(mut self, timeout: Duration) -> Self {
         self.http2_keep_alive_timeout = Some(timeout);
         self
     }
 
-    /// Sets whether HTTP/2 keepalive pings are sent even when no RPC or stream
-    /// is active.
+    /// Sets whether HTTP/2 keepalive pings are sent even when no call or
+    /// stream is open on the connection.
     ///
     /// Defaults to `false`. Does nothing unless
     /// [`Self::http2_keep_alive_interval`] is set.
     ///
+    /// With `false`:
+    ///
+    /// - A connection that fails while no call is open is noticed only by
+    ///   the next call made on it. That call fails once its ping goes
+    ///   unanswered and is not retried by this crate; the call after it
+    ///   opens a new connection.
+    /// - A call counts as open until its response has been read to the end
+    ///   or dropped. A response that the server has finished but that the
+    ///   caller still holds unread keeps the pings going, and LND, which no
+    ///   longer has a stream for it, treats them as pings without a stream.
+    ///   Read responses to the end, or drop them, when they are done.
+    ///
     /// LND defaults to `grpc.client-allow-ping-without-stream=false`, so
-    /// enabling this against a default LND node will cause LND to close idle
-    /// connections with `ENHANCE_YOUR_CALM` (`too_many_pings`). Only enable
-    /// this if the target LND node has
+    /// setting this to `true` against a default LND node makes LND close
+    /// idle connections with `ENHANCE_YOUR_CALM` (`too_many_pings`). Only set
+    /// it if the target LND node has
     /// `grpc.client-allow-ping-without-stream=true`.
     pub fn http2_keep_alive_while_idle(mut self, enabled: bool) -> Self {
         self.http2_keep_alive_while_idle = enabled;
         self
+    }
+
+    /// Refuses durations that hyper cannot work with: zero (a zero interval
+    /// pings without pause, a zero timeout fails a healthy connection at its
+    /// first ping) and anything above the limit (overflow, see
+    /// [`Self::MAX_HTTP2_KEEP_ALIVE_DURATION`]).
+    fn validate(&self) -> Result<(), std::io::Error> {
+        let check = |name: &str, value: Option<Duration>| match value {
+            Some(d) if d.is_zero() || d > Self::MAX_HTTP2_KEEP_ALIVE_DURATION => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{name} must be greater than zero and at most {} seconds, got {d:?}",
+                        Self::MAX_HTTP2_KEEP_ALIVE_DURATION.as_secs()
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        };
+        check("http2_keep_alive_interval", self.http2_keep_alive_interval)?;
+        check("http2_keep_alive_timeout", self.http2_keep_alive_timeout)
     }
 }
 
@@ -505,6 +588,9 @@ pub async fn connect(
 }
 
 /// Connects to an LND node using the supplied [`ConnectOptions`].
+///
+/// See [`ConnectOptions`] for what HTTP/2 keepalive requires (a Tokio runtime
+/// with the time driver enabled) and which durations are refused.
 pub async fn connect_with_options(
     cert: String,
     macaroon: String,
@@ -591,11 +677,17 @@ impl MyChannel {
 
     /// Creates a channel using the supplied [`ConnectOptions`] for either
     /// clear-text (`certificate == None`) or TLS (`certificate == Some(pem)`).
+    ///
+    /// Returns an error if a keepalive duration in `options` is zero or above
+    /// [`ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION`]. With keepalive set,
+    /// calls on the channel need a Tokio runtime with the time driver enabled
+    /// and panic without one.
     pub async fn new_with_options(
         certificate: Option<Vec<u8>>,
         uri: Uri,
         options: ConnectOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        options.validate()?;
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         let client = match certificate {

@@ -193,11 +193,83 @@ const H2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_EMPTY_SETTINGS: [u8; 9] = [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
 const H2_SETTINGS_ACK: [u8; 9] = [0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00];
 
-/// Performs the minimal HTTP/2 server handshake over a blocking stream
-/// (reads client preface and initial SETTINGS frame, replies with an empty
-/// SETTINGS frame and a SETTINGS ACK), then does not write anything further.
-fn complete_h2_handshake_sync(
+/// What a stalled test server does with a request before it goes quiet.
+#[derive(Clone, Copy)]
+enum StallAfter {
+    /// Reads the request headers and never answers.
+    Request,
+    /// Reads the request headers, answers with gRPC response headers, then
+    /// sends nothing more: a stream that opened and went quiet.
+    ResponseHeaders,
+}
+
+/// A HEADERS frame (END_HEADERS) for `stream_id` carrying `:status: 200` and
+/// `content-type: application/grpc`, HPACK-encoded by hand.
+fn h2_grpc_response_headers(stream_id: [u8; 4]) -> Vec<u8> {
+    let mut block = vec![0x88]; // indexed field 8: `:status: 200`
+    block.extend_from_slice(&[0x0f, 0x10]); // literal, name index 31: `content-type`
+    block.push(b"application/grpc".len() as u8);
+    block.extend_from_slice(b"application/grpc");
+
+    let mut frame = vec![0x00, 0x00, block.len() as u8, 0x01, 0x04];
+    frame.extend_from_slice(&stream_id);
+    frame.extend_from_slice(&block);
+    frame
+}
+
+fn h2_frame_len(frame_hdr: &[u8; 9]) -> usize {
+    ((frame_hdr[0] as usize) << 16) | ((frame_hdr[1] as usize) << 8) | frame_hdr[2] as usize
+}
+
+/// Serves one connection of a stalled clear-text server: the HTTP/2
+/// handshake, then frames are read until the request's HEADERS frame, the
+/// response headers are written if asked for, and `seen` is signalled. Nothing
+/// is read or written after that (no PING answers, no close).
+async fn serve_stalled_cleartext(
+    stream: &mut tokio::net::TcpStream,
+    stall_after: StallAfter,
+    seen: &tokio::sync::mpsc::UnboundedSender<()>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut preface = [0u8; 24];
+    stream.read_exact(&mut preface).await?;
+    assert_eq!(&preface, H2_CLIENT_PREFACE);
+
+    let mut frame_hdr = [0u8; 9];
+    stream.read_exact(&mut frame_hdr).await?;
+    assert_eq!(frame_hdr[3], 0x04, "expected client SETTINGS frame");
+    let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
+    stream.read_exact(&mut payload).await?;
+
+    stream.write_all(&H2_EMPTY_SETTINGS).await?;
+    stream.write_all(&H2_SETTINGS_ACK).await?;
+    stream.flush().await?;
+
+    loop {
+        stream.read_exact(&mut frame_hdr).await?;
+        let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
+        stream.read_exact(&mut payload).await?;
+        if frame_hdr[3] == 0x01 {
+            break;
+        }
+    }
+    if let StallAfter::ResponseHeaders = stall_after {
+        let stream_id = [frame_hdr[5], frame_hdr[6], frame_hdr[7], frame_hdr[8]];
+        stream
+            .write_all(&h2_grpc_response_headers(stream_id))
+            .await?;
+        stream.flush().await?;
+    }
+    let _ = seen.send(());
+    Ok(())
+}
+
+/// The blocking twin of [`serve_stalled_cleartext`] for the TLS server, which
+/// always stalls after the request.
+fn serve_stalled_sync(
     stream: &mut (impl std::io::Read + std::io::Write),
+    seen: &tokio::sync::mpsc::UnboundedSender<()>,
 ) -> std::io::Result<()> {
     let mut preface = [0u8; 24];
     stream.read_exact(&mut preface)?;
@@ -205,28 +277,58 @@ fn complete_h2_handshake_sync(
 
     let mut frame_hdr = [0u8; 9];
     stream.read_exact(&mut frame_hdr)?;
-    let len =
-        ((frame_hdr[0] as usize) << 16) | ((frame_hdr[1] as usize) << 8) | frame_hdr[2] as usize;
     assert_eq!(frame_hdr[3], 0x04, "expected client SETTINGS frame");
-    let mut payload = vec![0u8; len];
+    let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
     stream.read_exact(&mut payload)?;
 
     stream.write_all(&H2_EMPTY_SETTINGS)?;
     stream.write_all(&H2_SETTINGS_ACK)?;
     stream.flush()?;
+
+    loop {
+        stream.read_exact(&mut frame_hdr)?;
+        let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
+        stream.read_exact(&mut payload)?;
+        if frame_hdr[3] == 0x01 {
+            break;
+        }
+    }
+    let _ = seen.send(());
     Ok(())
 }
 
-/// Spawns a local clear-text TCP server that completes the HTTP/2 handshake
-/// and then goes completely quiet (no PING ACKs, no response, no close) until
-/// the returned shutdown sender is dropped.
-async fn spawn_stalled_cleartext_h2_server(
-) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// A stalled test server: its address, a receiver that gets one message each
+/// time a request's headers have arrived on a live HTTP/2 connection, and a
+/// guard that keeps the server (and its open connections) alive until dropped.
+struct StalledServer<G> {
+    addr: std::net::SocketAddr,
+    request_seen: tokio::sync::mpsc::UnboundedReceiver<()>,
+    _shutdown: G,
+}
 
+impl<G> StalledServer<G> {
+    /// Waits until the server has a request in hand, so that a later "still
+    /// pending" check is about a call the server really received, not about
+    /// a connection that was never made.
+    async fn wait_for_request(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), self.request_seen.recv())
+            .await
+            .expect("the server should receive the request")
+            .expect("the server task ended");
+    }
+}
+
+/// Spawns a local clear-text TCP server that completes the HTTP/2 handshake,
+/// takes each connection as far as `stall_after` says, and then goes
+/// completely quiet (no PING ACKs, no further frames, no close) until the
+/// returned server is dropped.
+async fn spawn_stalled_cleartext_h2_server(
+    stall_after: StallAfter,
+) -> StalledServer<tokio::sync::oneshot::Sender<()>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
 
     tokio::spawn(async move {
         let mut held = Vec::new();
@@ -235,41 +337,21 @@ async fn spawn_stalled_cleartext_h2_server(
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break };
-                    let mut preface = [0u8; 24];
-                    if stream.read_exact(&mut preface).await.is_err() {
-                        continue;
+                    if serve_stalled_cleartext(&mut stream, stall_after, &seen_tx).await.is_ok() {
+                        // Keep the TCP connection open without responding to PINGs.
+                        held.push(stream);
                     }
-                    assert_eq!(&preface, H2_CLIENT_PREFACE);
-
-                    let mut frame_hdr = [0u8; 9];
-                    if stream.read_exact(&mut frame_hdr).await.is_err() {
-                        continue;
-                    }
-                    let len = ((frame_hdr[0] as usize) << 16)
-                        | ((frame_hdr[1] as usize) << 8)
-                        | frame_hdr[2] as usize;
-                    assert_eq!(frame_hdr[3], 0x04, "expected client SETTINGS frame");
-                    let mut payload = vec![0u8; len];
-                    if stream.read_exact(&mut payload).await.is_err() {
-                        continue;
-                    }
-
-                    if stream.write_all(&H2_EMPTY_SETTINGS).await.is_err()
-                        || stream.write_all(&H2_SETTINGS_ACK).await.is_err()
-                        || stream.flush().await.is_err()
-                    {
-                        continue;
-                    }
-
-                    // Keep the TCP connection open without responding to PINGs.
-                    held.push(stream);
                 }
             }
         }
         drop(held);
     });
 
-    (addr, shutdown_tx)
+    StalledServer {
+        addr,
+        request_seen: seen_rx,
+        _shutdown: shutdown_tx,
+    }
 }
 
 /// Generates an ephemeral self-signed X.509 certificate and private key in
@@ -314,11 +396,12 @@ fn generate_test_cert() -> (openssl::pkey::PKey<openssl::pkey::Private>, X509, S
 }
 
 /// Spawns a local TLS+HTTP/2 server that accepts `expected_conns` connections,
-/// completes TLS (ALPN `h2`) and the HTTP/2 handshake on each, and then holds
-/// them open silently until `shutdown_tx` is dropped.
+/// completes TLS (ALPN `h2`) and the HTTP/2 handshake on each, reads the
+/// request headers, and then holds them open silently until the returned
+/// server is dropped. Also returns the server certificate as hex PEM.
 fn spawn_stalled_tls_h2_server(
     expected_conns: usize,
-) -> (std::net::SocketAddr, String, std::sync::mpsc::Sender<()>) {
+) -> (StalledServer<std::sync::mpsc::Sender<()>>, String) {
     use openssl::ssl::{AlpnError, SslAcceptor};
 
     let (pkey, cert, cert_hex) = generate_test_cert();
@@ -333,6 +416,7 @@ fn spawn_stalled_tls_h2_server(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
 
     std::thread::spawn(move || {
         let mut held = Vec::with_capacity(expected_conns);
@@ -343,7 +427,7 @@ fn spawn_stalled_tls_h2_server(
             let Ok(mut tls) = acceptor.accept(tcp) else {
                 continue;
             };
-            if complete_h2_handshake_sync(&mut tls).is_ok() {
+            if serve_stalled_sync(&mut tls, &seen_tx).is_ok() {
                 held.push(tls);
             }
         }
@@ -351,7 +435,14 @@ fn spawn_stalled_tls_h2_server(
         drop(held);
     });
 
-    (addr, cert_hex, shutdown_tx)
+    (
+        StalledServer {
+            addr,
+            request_seen: seen_rx,
+            _shutdown: shutdown_tx,
+        },
+        cert_hex,
+    )
 }
 
 fn error_chain_contains(err: &(dyn Error + 'static), needle: &str) -> bool {
@@ -376,10 +467,28 @@ fn test_lnd_node_config_struct_literal_backwards_compat() {
     assert_eq!(config.alias, "alice");
 }
 
+/// Asserts that `call` is still unanswered `wait` after the server received it.
+async fn assert_still_pending<G, T: std::fmt::Debug>(
+    server: &mut StalledServer<G>,
+    call: impl std::future::Future<Output = T>,
+    wait: Duration,
+) {
+    tokio::pin!(call);
+    tokio::select! {
+        done = &mut call => panic!("the call ended before the server had it: {done:?}"),
+        _ = server.wait_for_request() => {}
+    }
+    let pending = tokio::time::timeout(wait, &mut call).await;
+    assert!(
+        pending.is_err(),
+        "a client without keepalive should still be waiting after {wait:?}, got: {pending:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_http2_keepalive_cleartext_fails_stalled_connection() {
-    let (addr, _shutdown) = spawn_stalled_cleartext_h2_server().await;
-    let uri = format!("http://{addr}").parse::<Uri>().unwrap();
+    let mut server = spawn_stalled_cleartext_h2_server(StallAfter::Request).await;
+    let uri = format!("http://{}", server.addr).parse::<Uri>().unwrap();
 
     let interval = Duration::from_millis(100);
     let timeout = Duration::from_millis(100);
@@ -411,27 +520,132 @@ async fn test_http2_keepalive_cleartext_fails_stalled_connection() {
         error_chain_contains(&status, "keep-alive timed out"),
         "expected keep-alive timeout in error chain, got: {status:?}"
     );
+    server.wait_for_request().await;
 
-    // Without keepalive (default), the same pending RPC stays open past interval + timeout.
+    // Without keepalive (default), the same RPC, once the server has it, stays open past
+    // interval + timeout.
     let default_channel = MyChannel::new(None, uri).await.unwrap();
     let mut default_client = build_lnd_client(default_channel, "deadbeef".to_string());
-    let pending = tokio::time::timeout(
-        Duration::from_millis(500),
+    assert_still_pending(
+        &mut server,
         default_client
             .lightning()
             .get_info(lnrpc::GetInfoRequest {}),
+        Duration::from_millis(500),
     )
     .await;
+}
+
+/// The case a long-lived stream is in (`HtlcInterceptor`, `SubscribeInvoices`): the
+/// response headers have arrived, the stream is open, and then the peer goes quiet.
+#[tokio::test]
+async fn test_http2_keepalive_fails_open_stream_that_goes_quiet() {
+    let mut server = spawn_stalled_cleartext_h2_server(StallAfter::ResponseHeaders).await;
+    let uri = format!("http://{}", server.addr).parse::<Uri>().unwrap();
+
+    let options = ConnectOptions::new()
+        .http2_keep_alive_interval(Duration::from_millis(100))
+        .http2_keep_alive_timeout(Duration::from_millis(100));
+    let channel = MyChannel::new_with_options(None, uri.clone(), options)
+        .await
+        .unwrap();
+    let mut client = build_lnd_client(channel, "deadbeef".to_string());
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .lightning()
+            .subscribe_invoices(lnrpc::InvoiceSubscription::default()),
+    )
+    .await
+    .expect("the stream should open once the response headers arrive")
+    .expect("the stream should open")
+    .into_inner();
+    server.wait_for_request().await;
+
+    // The error here is a broken connection, not "keep-alive timed out": only the fact
+    // that the stream ends is asserted.
+    let next = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("keepalive should fail the quiet stream well before 5s");
+    assert!(next.is_err(), "the quiet stream should fail, got: {next:?}");
+
+    // Without keepalive the same open stream is still waiting past interval + timeout.
+    let default_channel = MyChannel::new(None, uri).await.unwrap();
+    let mut default_client = build_lnd_client(default_channel, "deadbeef".to_string());
+    let mut default_stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        default_client
+            .lightning()
+            .subscribe_invoices(lnrpc::InvoiceSubscription::default()),
+    )
+    .await
+    .expect("the stream should open once the response headers arrive")
+    .expect("the stream should open")
+    .into_inner();
+    server.wait_for_request().await;
+    let pending = tokio::time::timeout(Duration::from_millis(500), default_stream.message()).await;
     assert!(
         pending.is_err(),
-        "default client without keepalive should still be pending after 500ms, got: {pending:?}"
+        "a stream without keepalive should still be waiting after 500ms, got: {pending:?}"
     );
+}
+
+/// Durations hyper cannot work with are refused when the channel is created (hyper
+/// panics on overflow for very large ones), and the largest accepted ones work.
+#[tokio::test]
+async fn test_http2_keepalive_durations_are_checked() {
+    let uri = "http://127.0.0.1:1".parse::<Uri>().unwrap();
+    let ok = Duration::from_secs(20);
+    let too_long = ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION + Duration::from_nanos(1);
+    let refused = [
+        ConnectOptions::new().http2_keep_alive_interval(Duration::ZERO),
+        ConnectOptions::new().http2_keep_alive_interval(Duration::MAX),
+        ConnectOptions::new().http2_keep_alive_interval(too_long),
+        ConnectOptions::new()
+            .http2_keep_alive_interval(ok)
+            .http2_keep_alive_timeout(Duration::ZERO),
+        ConnectOptions::new()
+            .http2_keep_alive_interval(ok)
+            .http2_keep_alive_timeout(Duration::MAX),
+        ConnectOptions::new()
+            .http2_keep_alive_interval(ok)
+            .http2_keep_alive_timeout(too_long),
+    ];
+    for options in refused {
+        let err = MyChannel::new_with_options(None, uri.clone(), options.clone())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{options:?} should be refused"));
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .unwrap_or_else(|| panic!("expected an io::Error for {options:?}, got {err:?}"));
+        assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // The largest accepted values: a call goes out and waits, without a panic in hyper's
+    // deadline arithmetic.
+    let mut server = spawn_stalled_cleartext_h2_server(StallAfter::Request).await;
+    let uri = format!("http://{}", server.addr).parse::<Uri>().unwrap();
+    let options = ConnectOptions::new()
+        .http2_keep_alive_interval(ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION)
+        .http2_keep_alive_timeout(ConnectOptions::MAX_HTTP2_KEEP_ALIVE_DURATION);
+    let channel = MyChannel::new_with_options(None, uri, options)
+        .await
+        .unwrap();
+    let mut client = build_lnd_client(channel, "deadbeef".to_string());
+    assert_still_pending(
+        &mut server,
+        client.lightning().get_info(lnrpc::GetInfoRequest {}),
+        Duration::from_millis(200),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn test_http2_keepalive_tls_fails_stalled_connection() {
-    let (addr, cert_hex, _shutdown) = spawn_stalled_tls_h2_server(3);
-    let socket = addr.to_string();
+    let (mut server, cert_hex) = spawn_stalled_tls_h2_server(3);
+    let socket = server.addr.to_string();
 
     let interval = Duration::from_millis(100);
     let timeout = Duration::from_millis(100);
@@ -467,6 +681,7 @@ async fn test_http2_keepalive_tls_fails_stalled_connection() {
         error_chain_contains(&status, "keep-alive timed out"),
         "expected keep-alive timeout in TLS error chain, got: {status:?}"
     );
+    server.wait_for_request().await;
 
     // 2. connect_nodes_with_options forwards the keepalive options to each node client.
     let mut nodes = connect_nodes_with_options(
@@ -495,20 +710,19 @@ async fn test_http2_keepalive_tls_fails_stalled_connection() {
         error_chain_contains(&node_status, "keep-alive timed out"),
         "expected keep-alive timeout in connect_nodes_with_options error chain, got: {node_status:?}"
     );
+    server.wait_for_request().await;
 
-    // 3. Default connect (no keepalive) stays pending past interval + timeout.
+    // 3. Default connect (no keepalive): once the server has the RPC, it stays pending past
+    // interval + timeout.
     let mut default_client = connect(cert_hex, "deadbeef".to_string(), socket)
         .await
         .unwrap();
-    let pending = tokio::time::timeout(
-        Duration::from_millis(500),
+    assert_still_pending(
+        &mut server,
         default_client
             .lightning()
             .get_info(lnrpc::GetInfoRequest {}),
+        Duration::from_millis(500),
     )
     .await;
-    assert!(
-        pending.is_err(),
-        "default TLS client without keepalive should still be pending after 500ms, got: {pending:?}"
-    );
 }
