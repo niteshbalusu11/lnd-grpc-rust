@@ -13,6 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => PathBuf::from("vendor"),
     };
+    // Regenerate when a proto changes. Without this line Cargo reruns the script only when
+    // `LND_REPO_DIR` changes, and a build in a `target` directory that already exists keeps
+    // the code generated from the old protos.
+    println!("cargo:rerun-if-changed={}", dir.display());
 
     let protos = vec![
         "autopilotrpc/autopilot.proto",
