@@ -346,25 +346,29 @@ impl tonic::service::Interceptor for MacaroonInterceptor {
 /// # HTTP/2 keepalive
 ///
 /// With [`Self::http2_keep_alive_interval`] set, the client sends an HTTP/2
-/// `PING` on a connection once its calls have read nothing from it for that
+/// `PING` on a connection once its calls have had no activity on it for that
 /// long (what counts is listed at [`Self::http2_keep_alive_interval`]), and
 /// closes the connection when the answer does not arrive within
 /// [`Self::http2_keep_alive_timeout`]. Calls and streams on that connection
 /// then fail instead of waiting for ever on a peer that went quiet without
 /// closing (a network fault, a paused host).
 ///
-/// What the caller sees when a ping times out:
+/// When a ping times out, the connection is closed and whatever is still in
+/// flight on it fails:
 ///
-/// - A call still waiting for its response headers fails with
-///   `Code::Unavailable`, and `keep-alive timed out` appears in the error's
-///   source chain.
-/// - A call or stream that already received its response headers fails with
+/// - A request that was sent and is waiting for its response headers
+///   normally fails with `Code::Unavailable`, with `keep-alive timed out` in
+///   the error's source chain.
+/// - A response whose body is not complete (an open stream, or a call that
+///   has its headers but not yet its message) normally fails with
 ///   `Code::Unknown` ("error reading a body from connection", a broken pipe
 ///   underneath). This cannot be told apart from other losses of the
 ///   connection.
-/// - The connection is closed. Later calls use another one: a new
-///   connection, or one that another call has opened meanwhile. Every
-///   connection the client opens has the same settings.
+/// - A response that had already arrived completely can still be read.
+///
+/// Later calls use another connection: a new one, or one that another call
+/// has opened meanwhile. Every connection the client opens has the same
+/// settings.
 ///
 /// # Requirements and limits
 ///
@@ -375,9 +379,7 @@ impl tonic::service::Interceptor for MacaroonInterceptor {
 ///   most [`Self::MAX_HTTP2_KEEP_ALIVE_DURATION`]. Both are checked when a
 ///   channel is created, the timeout also when no interval is set:
 ///   [`MyChannel::new_with_options`] and [`connect_with_options`] return an
-///   error for any other value, and [`connect_nodes_with_options`] returns it
-///   as the error of the first node (with no nodes, no channel is created and
-///   nothing is checked).
+///   error for any other value; for [`connect_nodes_with_options`] see there.
 ///
 /// # LND server keepalive limits
 ///
@@ -390,12 +392,13 @@ impl tonic::service::Interceptor for MacaroonInterceptor {
 ///   client pings are allowed while no call or stream is open. When they are
 ///   not, pings on such a connection must be at least two hours apart.
 ///
-/// A ping that arrives sooner than allowed is counted as a strike. After the
-/// server has sent response headers or data on the connection, the next ping
-/// is let through without this check and clears the strikes. On the third
-/// strike the server closes the connection with a `GOAWAY` frame carrying
-/// `ENHANCE_YOUR_CALM` (`too_many_pings`), which fails every call and stream
-/// on it.
+/// LND goes by when pings **arrive**. A ping that arrives sooner than allowed
+/// is counted as a strike. After the server has sent the headers, data or
+/// trailers of a call it handled (not the answer to a call it turned away
+/// before handling it), the next ping is let through without this check and
+/// clears the strikes. On the third strike the server closes the connection
+/// with a `GOAWAY` frame carrying `ENHANCE_YOUR_CALM` (`too_many_pings`),
+/// which fails every call and stream on it.
 ///
 /// Against an LND node with default settings, use an interval well above `5s`
 /// (for example `20s`, with a timeout of `10s`) and leave
@@ -420,25 +423,29 @@ impl ConnectOptions {
         Self::default()
     }
 
-    /// Sets how long a connection's calls may go without reading anything
-    /// from it before an HTTP/2 `PING` is sent.
+    /// Sets how long a connection's calls may go without activity before an
+    /// HTTP/2 `PING` is sent.
     ///
     /// Pass `None` to disable HTTP/2 keepalive (the default).
     ///
-    /// The time is counted from the last response headers, response data or
-    /// trailers that a call read, or from the answer to the previous ping.
-    /// Data that has arrived but that the caller has not yet read from its
-    /// response does not count, and neither do other frames from the peer
-    /// (window updates, the peer's own pings). Two pings are never closer
-    /// together than the interval plus the time the answer takes.
+    /// The time is counted from the last activity hyper records for a call
+    /// on the connection: its response headers arriving, the caller reading
+    /// response data or reaching the end of a response, or the answer to the
+    /// previous ping. Response data that has arrived but that the caller has
+    /// not yet read does not count, and neither do other frames from the
+    /// peer (window updates, the peer's own pings). A ping is not sent while
+    /// the previous one is unanswered, so two pings are never **sent** closer
+    /// together than the interval plus the time the answer takes; a server
+    /// that goes by when pings arrive can still see them slightly closer or
+    /// further apart, so leave a margin above its limit.
     ///
     /// Must be greater than zero and at most
     /// [`Self::MAX_HTTP2_KEEP_ALIVE_DURATION`].
     ///
     /// Against an LND node with default settings
     /// (`grpc.client-ping-min-wait=5s`), set this well above `5s` (for example
-    /// `20s`). With a shorter interval LND closes a connection whose streams
-    /// are quiet after a few pings: see
+    /// `20s`). When pings arrive closer together than that limit, LND closes
+    /// a connection whose streams are quiet after a few of them: see
     /// [LND server keepalive limits](Self#lnd-server-keepalive-limits).
     pub fn http2_keep_alive_interval(mut self, interval: impl Into<Option<Duration>>) -> Self {
         self.http2_keep_alive_interval = interval.into();
@@ -468,22 +475,28 @@ impl ConnectOptions {
     ///
     /// With `false`:
     ///
-    /// - A connection that fails while no call is open is noticed only by
-    ///   the next call that uses it. That call fails once its ping goes
-    ///   unanswered and is not retried by this crate. (A connection left
-    ///   unused for 90 seconds is dropped by the client's pool, so a call
-    ///   after a longer pause opens a new connection instead.)
-    /// - A call counts as open until its response is **dropped**; for a
-    ///   stream that is the `tonic::Streaming` value. Reading it to the end
-    ///   is not enough: a stream that has returned `Ok(None)` and is still
-    ///   held keeps the pings going, and LND, which has no stream left for
-    ///   it, treats them as pings without a stream. Drop responses and
-    ///   streams when they are done.
+    /// - A connection that stops answering while no call is open is noticed,
+    ///   as a rule, only by the next call that uses it. That call fails once
+    ///   its ping goes unanswered and is not retried by this crate. (The
+    ///   client's pool does not hand out a connection it last handed out
+    ///   more than 90 seconds earlier; such a call opens a new connection
+    ///   instead. A connection the peer closed properly is noticed without
+    ///   a call.)
+    /// - A call counts as open for as long as hyper still holds its request
+    ///   or its response. For the response that is, as a rule, until it is
+    ///   **dropped**; for a stream this is the `tonic::Streaming` value, and
+    ///   reading it to the end is not enough. For a client-streaming or
+    ///   bidirectional call it is also until the request stream has ended
+    ///   (drop the sender) or the server has ended the call. A finished
+    ///   stream that is still held can therefore keep the pings going, and
+    ///   LND, which has no stream left for it, treats them as pings without
+    ///   a stream. Drop responses, streams and request senders when they
+    ///   are done.
     ///
     /// With `true`, pings also go out on a connection with no call open. A
     /// default LND node (`grpc.client-allow-ping-without-stream=false`)
-    /// wants such pings at least two hours apart, so with any shorter
-    /// interval it closes idle connections with `ENHANCE_YOUR_CALM`
+    /// wants such pings to arrive at least two hours apart, so with a
+    /// shorter interval it closes idle connections with `ENHANCE_YOUR_CALM`
     /// (`too_many_pings`). Only set this for an LND node that has
     /// `grpc.client-allow-ping-without-stream=true`.
     pub fn http2_keep_alive_while_idle(mut self, enabled: bool) -> Self {
@@ -623,8 +636,9 @@ pub async fn connect_nodes(
 /// Connects to multiple LND nodes using the supplied [`ConnectOptions`] for
 /// each connection.
 ///
-/// The options are checked when each node's channel is created: a keepalive
-/// duration that [`ConnectOptions`] refuses comes back as
+/// The aliases of all nodes are checked first. The options are checked when a
+/// node's channel is created, after that node's certificate has been decoded:
+/// a keepalive duration that [`ConnectOptions`] refuses then comes back as
 /// [`LndConnectError::NodeConnect`] for the first node, and with no nodes
 /// nothing is checked.
 pub async fn connect_nodes_with_options(

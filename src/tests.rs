@@ -225,13 +225,14 @@ fn h2_frame_len(frame_hdr: &[u8; 9]) -> usize {
 /// handshake, then frames are read until the request's HEADERS frame, the
 /// response headers are written if asked for, and `seen` is signalled. Nothing
 /// is written after that (no PING answers, no close). The client's frames are
-/// still read, and `ping_seen` is signalled for each PING it sends, until the
-/// client closes the connection.
+/// read from the first one until the client closes the connection, `ping_seen`
+/// is signalled for each PING among them, and `pings` holds their number.
 async fn serve_stalled_cleartext(
     stream: &mut tokio::net::TcpStream,
     stall_after: StallAfter,
     seen: &tokio::sync::mpsc::UnboundedSender<()>,
     ping_seen: &tokio::sync::mpsc::UnboundedSender<()>,
+    pings: &mut usize,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -249,10 +250,17 @@ async fn serve_stalled_cleartext(
     stream.write_all(&H2_SETTINGS_ACK).await?;
     stream.flush().await?;
 
+    // A PING frame that is not an acknowledgement.
+    let is_ping = |frame_hdr: &[u8; 9]| frame_hdr[3] == 0x06 && frame_hdr[4] & 0x01 == 0;
+
     loop {
         stream.read_exact(&mut frame_hdr).await?;
         let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
         stream.read_exact(&mut payload).await?;
+        if is_ping(&frame_hdr) {
+            *pings += 1;
+            let _ = ping_seen.send(());
+        }
         if frame_hdr[3] == 0x01 {
             break;
         }
@@ -270,8 +278,8 @@ async fn serve_stalled_cleartext(
         stream.read_exact(&mut frame_hdr).await?;
         let mut payload = vec![0u8; h2_frame_len(&frame_hdr)];
         stream.read_exact(&mut payload).await?;
-        // A PING frame that is not an acknowledgement.
-        if frame_hdr[3] == 0x06 && frame_hdr[4] & 0x01 == 0 {
+        if is_ping(&frame_hdr) {
+            *pings += 1;
             let _ = ping_seen.send(());
         }
     }
@@ -311,13 +319,15 @@ fn serve_stalled_sync(
 
 /// A stalled test server: its address, a receiver that gets one message each
 /// time a request's headers have arrived on a live HTTP/2 connection, a
-/// receiver that gets one message for each PING a client sends afterwards
-/// (clear-text server only), and a guard that keeps the server (and its open
-/// connections) alive until dropped.
+/// receiver that gets one message for each PING a client sends and one that
+/// gets, when a client closes its connection, the number of PINGs that
+/// connection carried (both clear-text server only), and a guard that keeps
+/// the server (and its open connections) alive until dropped.
 struct StalledServer<G> {
     addr: std::net::SocketAddr,
     request_seen: tokio::sync::mpsc::UnboundedReceiver<()>,
     ping_seen: tokio::sync::mpsc::UnboundedReceiver<()>,
+    closed: tokio::sync::mpsc::UnboundedReceiver<usize>,
     _shutdown: G,
 }
 
@@ -340,6 +350,15 @@ impl<G> StalledServer<G> {
             .expect("the server task ended");
     }
 
+    /// Waits until a client has closed a connection and returns the number of PINGs
+    /// the server read on it, from its first frame to its end.
+    async fn wait_for_closed_connection(&mut self) -> usize {
+        tokio::time::timeout(Duration::from_secs(10), self.closed.recv())
+            .await
+            .expect("the client should close its connection")
+            .expect("the server task ended")
+    }
+
     /// Whether a PING has arrived that no `wait_for_ping` has taken yet.
     fn has_unseen_ping(&mut self) -> bool {
         self.ping_seen.try_recv().is_ok()
@@ -360,6 +379,7 @@ async fn spawn_stalled_cleartext_h2_server(
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ping_tx, ping_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
 
     tokio::spawn(async move {
         loop {
@@ -369,11 +389,20 @@ async fn spawn_stalled_cleartext_h2_server(
                     let Ok((mut stream, _)) = accepted else { break };
                     let seen_tx = seen_tx.clone();
                     let ping_tx = ping_tx.clone();
+                    let closed_tx = closed_tx.clone();
                     tokio::spawn(async move {
                         // Ends when the client closes the connection; until then the
                         // connection stays open and unanswered.
-                        let _ = serve_stalled_cleartext(&mut stream, stall_after, &seen_tx, &ping_tx)
-                            .await;
+                        let mut pings = 0;
+                        let _ = serve_stalled_cleartext(
+                            &mut stream,
+                            stall_after,
+                            &seen_tx,
+                            &ping_tx,
+                            &mut pings,
+                        )
+                        .await;
+                        let _ = closed_tx.send(pings);
                     });
                 }
             }
@@ -384,6 +413,7 @@ async fn spawn_stalled_cleartext_h2_server(
         addr,
         request_seen: seen_rx,
         ping_seen: ping_rx,
+        closed: closed_rx,
         _shutdown: shutdown_tx,
     }
 }
@@ -451,8 +481,10 @@ fn spawn_stalled_tls_h2_server(
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
     let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
-    // The TLS server does not report PINGs: the sender is dropped at once.
+    // The TLS server does not report PINGs or closed connections: the senders are
+    // dropped at once.
     let (_, ping_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_, closed_rx) = tokio::sync::mpsc::unbounded_channel();
 
     std::thread::spawn(move || {
         let mut held = Vec::with_capacity(expected_conns);
@@ -476,6 +508,7 @@ fn spawn_stalled_tls_h2_server(
             addr,
             request_seen: seen_rx,
             ping_seen: ping_rx,
+            closed: closed_rx,
             _shutdown: shutdown_tx,
         },
         cert_hex,
@@ -612,11 +645,14 @@ async fn test_http2_keepalive_fails_open_stream_that_goes_quiet() {
         tonic::Code::Unknown,
         "unexpected status for a stream whose connection was closed: {status:?}"
     );
-    server.wait_for_ping().await;
-    assert!(
-        !server.has_unseen_ping(),
+    // The client closed the connection after one unanswered PING: the count is the
+    // server's, taken over the whole connection once it has read the connection's end.
+    assert_eq!(
+        server.wait_for_closed_connection().await,
+        1,
         "one unanswered PING should end the connection"
     );
+    server.wait_for_ping().await;
 
     // Without keepalive the same open stream is still waiting past interval + timeout.
     let default_channel = MyChannel::new(None, uri).await.unwrap();
