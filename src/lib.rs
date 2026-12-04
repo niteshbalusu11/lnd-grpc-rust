@@ -5,7 +5,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use openssl::{
     ssl::{SslConnector, SslMethod},
-    x509::X509,
+    x509::{store::X509StoreBuilder, verify::X509VerifyFlags, X509},
 };
 pub use prost;
 use std::{
@@ -481,7 +481,18 @@ impl MyChannel {
             Some(pem) => {
                 let ca = X509::from_pem(&pem[..])?;
                 let mut connector = SslConnector::builder(SslMethod::tls())?;
-                connector.cert_store_mut().add_cert(ca)?;
+                // Trust only the supplied certificate. `SslConnector::builder` loads the
+                // system CA store, and the hostname is not verified below, so keeping
+                // that store would let any CA-signed certificate pass for lnd and
+                // receive the macaroon.
+                let mut store = X509StoreBuilder::new()?;
+                store.add_cert(ca)?;
+                connector.set_cert_store(store.build());
+                // Accept the supplied certificate itself as the trust anchor even when
+                // it is not self-signed (for example a CA-issued certificate).
+                connector
+                    .verify_param_mut()
+                    .set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
                 connector.set_alpn_protos(ALPN_H2_WIRE)?;
                 let mut https = HttpsConnector::with_connector(http, connector)?;
                 https.set_callback(|c, _| {
